@@ -1,30 +1,38 @@
 use log::{debug, error, info, warn};
 use notify::{EventKind, RecursiveMode};
+use rust_i18n::t;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::watcher::FileProcessor;
-use crate::clipboard;
 use crate::config::Config;
-use crate::ipc;
+use crate::delivery;
 use crate::parser;
 use crate::permissions;
 
 static LAST_PROCESSED_ROWID: Mutex<i64> = Mutex::new(0);
 
+#[derive(serde::Deserialize)]
+struct MessageRow {
+    rowid: i64,
+    text: Option<String>,
+}
+
 #[derive(Clone)]
-pub struct MessageProcessor;
+pub struct MessageProcessor {
+    config: Arc<Mutex<Config>>,
+}
 
 impl MessageProcessor {
-    pub fn new() -> Self {
+    pub fn new(config: Arc<Mutex<Config>>) -> Self {
         if let Ok(rowid) = Self::get_latest_message_rowid() {
             let mut last_processed = LAST_PROCESSED_ROWID.lock().unwrap();
             *last_processed = rowid;
             info!("Initialized last processed ROWID to {}", rowid);
         }
 
-        Self {}
+        Self { config }
     }
 
     // 获取数据库中最新的消息ROWID
@@ -64,7 +72,7 @@ impl FileProcessor for MessageProcessor {
 
     fn process_file(
         &self,
-        path: &Path,
+        _path: &Path,
         event_kind: &EventKind,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         debug!("process_file_event_kind: {:?}", event_kind);
@@ -76,8 +84,7 @@ impl FileProcessor for MessageProcessor {
             return Ok(());
         }
 
-        debug!("Message file change detected: {:?}", path);
-        debug!("检测到 NickNameCache 文件变化，可能有新消息");
+        debug!("NickNameCache file change detected, possible new message");
 
         let home_dir = env::var("HOME")?;
         let db_path = PathBuf::from(&home_dir).join("Library/Messages/chat.db");
@@ -90,20 +97,22 @@ impl FileProcessor for MessageProcessor {
             debug!("Last processed ROWID: {}", last_rowid);
         }
 
+        // Read oldest-first so a burst of more than LIMIT new messages is
+        // drained across successive events instead of being skipped: the
+        // ROWID only advances to the last row actually processed.
         let sql = format!(
-            "SELECT m.ROWID, m.text, h.id as phone_number, datetime(m.date/1000000000 + strftime('%s', '2001-01-01'), 'unixepoch', 'localtime') as date_formatted
+            "SELECT m.ROWID AS rowid, m.text AS text
              FROM message m
-             LEFT JOIN handle h ON m.handle_id = h.ROWID
              WHERE m.ROWID > {}
-             ORDER BY m.ROWID DESC
+             ORDER BY m.ROWID ASC
              LIMIT 10;",
             last_rowid
         );
         debug!("SQL query: {}", sql);
 
-        // 执行SQLite查询
-        debug!("Executing SQLite query...");
+        // -json keeps message text (which may contain '|' or newlines) intact
         let output = std::process::Command::new("sqlite3")
+            .arg("-json")
             .arg(db_path.to_str().unwrap())
             .arg(sql)
             .output()?;
@@ -112,91 +121,48 @@ impl FileProcessor for MessageProcessor {
             let output_str = String::from_utf8_lossy(&output.stdout);
             debug!("SQLite output: {}", output_str);
 
-            let messages = parse_sqlite_output(&output_str);
-            debug!("Parsed {} messages", messages.len());
+            let trimmed = output_str.trim();
+            if trimmed.is_empty() {
+                debug!("No new messages found");
+                return Ok(());
+            }
 
-            for (i, message) in messages.iter().enumerate() {
-                debug!("Processing message {}: {}", i, message);
-                if let Some(code) = parser::extract_verification_code(message) {
-                    info!("Found verification code in message: {}", code);
+            let rows: Vec<MessageRow> = match serde_json::from_str(trimmed) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    error!("Failed to parse sqlite JSON output: {}", e);
+                    return Ok(());
+                }
+            };
+            debug!("Parsed {} messages", rows.len());
 
-                    let config = Config::load().unwrap_or_default();
+            Config::reload_if_changed(&self.config);
+            let max_rowid = rows.iter().map(|row| row.rowid).max();
 
-                    // 如果悬浮窗启用，只显示悬浮窗，不自动输入
-                    if config.floating_window {
-                        match ipc::spawn_floating_window(&code, "iMessage") {
-                            Ok(_) => debug!("Floating window spawned successfully"),
-                            Err(e) => error!("Failed to spawn floating window: {}", e),
-                        }
-                    } else {
-                        // 悬浮窗关闭时，根据配置自动处理
-                        if config.direct_input {
-                            // 直接输入模式，不占用剪贴板
-                            if let Err(e) = clipboard::auto_paste(true, &code) {
-                                error!("Failed to direct input verification code: {}", e);
-                            } else {
-                                info!("Direct input verification code: {}", code);
+            for row in &rows {
+                let Some(text) = row.text.as_deref() else {
+                    continue;
+                };
+                debug!("Processing message {}: {}", row.rowid, text);
 
-                                // 如果 auto_enter 启用，在直接输入后立即按下回车键
-                                if config.auto_enter {
-                                    if let Err(e) = clipboard::press_enter() {
-                                        error!("Failed to press enter key: {}", e);
-                                    } else {
-                                        info!("Auto-pressed enter key");
-                                    }
-                                }
-                            }
-                        } else {
-                            // 剪贴板模式（默认行为）
-                            if let Err(e) = clipboard::copy_to_clipboard(&code) {
-                                error!("Failed to copy verification code to clipboard: {}", e);
-                            } else {
-                                info!("Auto-copied verification code to clipboard: {}", code);
+                let config = self.config.lock().unwrap().clone();
 
-                                // 如果 auto_paste 启用，自动粘贴
-                                if config.auto_paste {
-                                    if let Err(e) = clipboard::auto_paste(false, &code) {
-                                        error!("Failed to auto-paste verification code: {}", e);
-                                    } else {
-                                        info!("Auto-pasted verification code: {}", code);
-
-                                        // 如果 auto_enter 启用，在自动粘贴后立即按下回车键
-                                        if config.auto_enter {
-                                            if let Err(e) = clipboard::press_enter() {
-                                                error!("Failed to press enter key: {}", e);
-                                            } else {
-                                                info!("Auto-pressed enter key");
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // 如果 auto_paste 未启用但 auto_enter 启用，在复制后立即按下回车键
-                                    if config.auto_enter {
-                                        if let Err(e) = clipboard::press_enter() {
-                                            error!("Failed to press enter key: {}", e);
-                                        } else {
-                                            info!("Auto-pressed enter key");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if let Some(code) = parser::extract_verification_code(
+                    text,
+                    &config.verification_keywords,
+                    &config.verification_regex,
+                ) {
+                    info!("{}", t!("monitor.found_verification_code_message", code = code));
+                    delivery::deliver_code(&code, "iMessage", &config);
                 } else {
-                    debug!("No verification code found in message");
+                    debug!("No verification code found in message {}", row.rowid);
                 }
             }
 
-            if !messages.is_empty() {
-                if let Ok(rowid) = get_last_rowid(&output_str) {
-                    debug!("Updating last processed ROWID to {}", rowid);
-                    let mut last_processed = LAST_PROCESSED_ROWID.lock().unwrap();
-                    *last_processed = rowid;
-                } else {
-                    warn!("Failed to get last ROWID from output");
-                }
-            } else {
-                debug!("No new messages found");
+            if let Some(max_rowid) = max_rowid {
+                debug!("Updating last processed ROWID to {}", max_rowid);
+                let mut last_processed = LAST_PROCESSED_ROWID.lock().unwrap();
+                *last_processed = max_rowid;
             }
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -217,33 +183,4 @@ impl FileProcessor for MessageProcessor {
 
         Ok(())
     }
-}
-
-fn parse_sqlite_output(output: &str) -> Vec<String> {
-    let mut result = Vec::new();
-
-    for line in output.lines() {
-        if !line.trim().is_empty() {
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() >= 2 {
-                let id = parts[0].trim();
-                let text = parts[1].trim();
-                debug!("New message found with ID {}: {}", id, text);
-                result.push(text.to_string());
-            }
-        }
-    }
-
-    result
-}
-
-fn get_last_rowid(output: &str) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
-    let lines: Vec<&str> = output.trim().lines().collect();
-    if !lines.is_empty() && !lines[0].is_empty() {
-        let parts: Vec<&str> = lines[0].split('|').collect();
-        if !parts.is_empty() {
-            return Ok(parts[0].parse()?);
-        }
-    }
-    Err("No valid ROWID found".into())
 }

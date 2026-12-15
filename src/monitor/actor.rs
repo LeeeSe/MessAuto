@@ -2,19 +2,23 @@ use super::{
     commands::MonitorCommand, email::EmailProcessor, message::MessageProcessor,
     watcher::FileWatcher,
 };
+use crate::config::Config;
 use rust_i18n::t;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::Receiver;
 
 pub struct MonitorActor {
     receiver: Receiver<MonitorCommand>,
+    config: Arc<Mutex<Config>>,
     message_watcher: Option<FileWatcher<MessageProcessor>>,
     email_watcher: Option<FileWatcher<EmailProcessor>>,
 }
 
 impl MonitorActor {
-    pub fn new(receiver: Receiver<MonitorCommand>) -> Self {
+    pub fn new(receiver: Receiver<MonitorCommand>, config: Arc<Mutex<Config>>) -> Self {
         Self {
             receiver,
+            config,
             message_watcher: None,
             email_watcher: None,
         }
@@ -36,7 +40,7 @@ impl MonitorActor {
                     return;
                 }
                 log::info!("{}", t!("actor.starting_message_monitoring"));
-                let mut watcher = FileWatcher::new(MessageProcessor::new());
+                let mut watcher = FileWatcher::new(MessageProcessor::new(self.config.clone()));
                 if let Err(e) = watcher.start() {
                     log::error!("{}", t!("actor.failed_to_start_message_watcher", error = e));
                 } else {
@@ -59,7 +63,7 @@ impl MonitorActor {
                     return;
                 }
                 log::info!("{}", t!("actor.starting_email_monitoring"));
-                let mut watcher = FileWatcher::new(EmailProcessor::new());
+                let mut watcher = FileWatcher::new(EmailProcessor::new(self.config.clone()));
                 if let Err(e) = watcher.start() {
                     log::error!("{}", t!("actor.failed_to_start_email_watcher", error = e));
                 } else {

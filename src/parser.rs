@@ -1,43 +1,79 @@
-use crate::config::Config;
+use crate::config::DEFAULT_VERIFICATION_REGEX;
 use fancy_regex::Regex;
 
-pub fn extract_verification_code(content: &str) -> Option<String> {
-    let config = Config::load().unwrap_or_default();
+/// Extract a verification code from `content`. Keywords and regex pattern are
+/// passed in (not read from the config file) so callers can share one loaded
+/// config and tests run without touching `~/Library/Application Support`.
+pub fn extract_verification_code(
+    content: &str,
+    keywords: &[String],
+    regex_pattern: &str,
+) -> Option<String> {
+    let keyword_bounds = find_first_keyword_position(content, keywords)?;
 
-    let keyword_bounds = find_first_keyword_position(content, &config.verification_keywords);
-    if keyword_bounds.is_none() {
-        return None;
-    }
-    let keyword_bounds = keyword_bounds.unwrap();
-
-    let candidates = extract_candidate_codes(content, &config.verification_regex);
+    let candidates = extract_candidate_codes(content, regex_pattern);
     if candidates.is_empty() {
         return None;
     }
 
-    let filtered_candidates = filter_candidates_step1(candidates, content);
+    let filtered_candidates = filter_candidates(candidates);
     if filtered_candidates.is_empty() {
         return None;
     }
 
-    let result = find_closest_candidate(filtered_candidates, keyword_bounds);
-
-    result
+    find_closest_candidate(filtered_candidates, keyword_bounds)
 }
 
 fn find_first_keyword_position(text: &str, keywords: &[String]) -> Option<(usize, usize)> {
-    let text_lower = text.to_lowercase();
+    // Lowercase incrementally, recording for each lowercased byte which
+    // original byte offset it came from, so match positions map back to
+    // coordinates in `text` even when to_lowercase() changes char lengths.
+    let mut lower = String::with_capacity(text.len());
+    let mut offsets: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    for (orig_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+            for _ in 0..lc.len_utf8() {
+                offsets.push(orig_idx);
+            }
+        }
+    }
+    offsets.push(text.len());
+
     for keyword in keywords {
         let keyword_lower = keyword.to_lowercase();
-        if let Some(pos) = text_lower.find(&keyword_lower) {
-            return Some((pos, pos + keyword.len()));
+        if keyword_lower.is_empty() {
+            continue;
+        }
+        if let Some(pos) = lower.find(&keyword_lower) {
+            let start = offsets[pos];
+            let end = *offsets
+                .get(pos + keyword_lower.len())
+                .unwrap_or(&text.len());
+            return Some((start, end));
         }
     }
     None
 }
 
 fn extract_candidate_codes(text: &str, pattern: &str) -> Vec<(String, usize)> {
-    let re = Regex::new(pattern).unwrap();
+    // The pattern comes from user-editable config; fall back to the default
+    // instead of panicking when it is invalid.
+    let re = match Regex::new(pattern) {
+        Ok(re) => re,
+        Err(e) => {
+            log::error!(
+                "Invalid verification_regex {:?}: {}; falling back to the default pattern",
+                pattern,
+                e
+            );
+            match Regex::new(DEFAULT_VERIFICATION_REGEX) {
+                Ok(re) => re,
+                Err(_) => return Vec::new(),
+            }
+        }
+    };
+
     let mut candidates = Vec::new();
 
     for result in re.find_iter(text) {
@@ -53,18 +89,11 @@ fn extract_candidate_codes(text: &str, pattern: &str) -> Vec<(String, usize)> {
     candidates
 }
 
-fn filter_candidates_step1(candidates: Vec<(String, usize)>, _text: &str) -> Vec<(String, usize)> {
-    let mut filtered = Vec::new();
-
-    for (code, pos) in candidates {
-        if code.matches('-').count() > 1 {
-            continue;
-        }
-
-        filtered.push((code, pos));
-    }
-
-    filtered
+fn filter_candidates(candidates: Vec<(String, usize)>) -> Vec<(String, usize)> {
+    candidates
+        .into_iter()
+        .filter(|(code, _)| code.matches('-').count() <= 1)
+        .collect()
 }
 
 fn find_closest_candidate(
@@ -100,8 +129,13 @@ fn find_closest_candidate(
 mod tests {
     use super::*;
 
+    fn defaults() -> crate::config::Config {
+        crate::config::Config::default()
+    }
+
     #[test]
     fn test_extract_verification_code_comprehensive_accuracy() {
+        let config = defaults();
         let test_cases = vec![
             (
                 "【自如网】自如验证码 356407，有效时间为一分钟，请勿将验证码告知任何人！如非您本人操作，请及时致电4001001111",
@@ -217,7 +251,8 @@ mod tests {
 
         for (input, expected) in test_cases {
             total_tests += 1;
-            let result = extract_verification_code(input);
+            let result =
+                extract_verification_code(input, &config.verification_keywords, &config.verification_regex);
 
             if result == expected {
                 passed_tests += 1;
@@ -246,5 +281,22 @@ mod tests {
         }
 
         assert_eq!(passed_tests, total_tests, "验证码提取正确率未达到100%");
+    }
+
+    #[test]
+    fn test_invalid_regex_falls_back_to_default() {
+        let config = defaults();
+        let input = "【AIdea】您的验证码为：282443，请勿泄露于他人！";
+        let result = extract_verification_code(input, &config.verification_keywords, "[unclosed");
+        assert_eq!(result, Some("282443".to_string()));
+    }
+
+    #[test]
+    fn test_keyword_position_survives_lowercase_expansion() {
+        let config = defaults();
+        // 'İ' (U+0130) lowercases to two chars, shifting naive byte offsets.
+        let input = "İİ verification code: 246810";
+        let result = extract_verification_code(input, &config.verification_keywords, &config.verification_regex);
+        assert_eq!(result, Some("246810".to_string()));
     }
 }

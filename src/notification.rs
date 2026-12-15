@@ -10,7 +10,10 @@ fn get_icon_script_part() -> String {
                 path.push("Contents/Resources/Messauto.icns");
 
                 if path.exists() {
-                    return format!(r#"with icon (POSIX file "{}")"#, path.to_string_lossy());
+                    return format!(
+                        r#"with icon (POSIX file "{}")"#,
+                        escape_applescript(&path.to_string_lossy())
+                    );
                 }
             }
         }
@@ -21,23 +24,31 @@ fn get_icon_script_part() -> String {
     "".to_string()
 }
 
+/// Escape backslashes and double quotes so interpolated text cannot break
+/// out of the AppleScript string literals.
+fn escape_applescript(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 pub fn dialog(title: &str, content: &str, true_button: &str, false_button: &str) -> bool {
     let icon_part = get_icon_script_part();
 
     let script = format!(
         r#"display dialog "{content}" with title "{title}" {icon_part} buttons {{"{false_button}", "{true_button}"}} default button "{true_button}" cancel button "{false_button}""#,
-        title = title,
-        content = content,
-        true_button = true_button,
-        false_button = false_button,
+        title = escape_applescript(title),
+        content = escape_applescript(content),
+        true_button = escape_applescript(true_button),
+        false_button = escape_applescript(false_button),
         icon_part = icon_part
     );
 
-    let output = Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .expect("Failed to execute command");
+    let output = match Command::new("osascript").arg("-e").arg(&script).output() {
+        Ok(output) => output,
+        Err(e) => {
+            log::error!("Failed to execute osascript: {}", e);
+            return false;
+        }
+    };
 
     if output.status.success() {
         let button_pressed = String::from_utf8_lossy(&output.stdout);

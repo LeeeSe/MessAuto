@@ -1,5 +1,6 @@
 mod clipboard;
 mod config;
+mod delivery;
 mod floating_window;
 mod ipc;
 mod language;
@@ -35,6 +36,13 @@ fn main() {
             .init();
     }
 
+    // Floating-window child processes just render a code and exit; check
+    // this first so they don't repeat permission dialogs or launch-at-login
+    // sync on every spawn.
+    if floating_window::maybe_start_floating_window() {
+        return;
+    }
+
     let app_config = match config::Config::load() {
         Ok(config) => Arc::new(Mutex::new(config)),
         Err(e) => {
@@ -56,11 +64,7 @@ fn main() {
         }
     }
 
-    if floating_window::maybe_start_floating_window() {
-        return;
-    }
-
-    info!("{}", t!("monitor.starting_auto_update_checker"));
+    info!("{}", t!("updater.starting_auto_update_checker"));
     updater::start_auto_update_checker();
 
     let test_mode = env::args().any(|arg| arg == "--test");
@@ -106,7 +110,7 @@ fn main() {
         info!("{}", t!("tray.about_to_run_tray_application"));
 
         let _guard = rt.enter();
-        let monitor_sender = monitor::start_monitoring_actor();
+        let monitor_sender = monitor::start_monitoring_actor(app_config.clone());
 
         tray::run_tray_application(
             quit_requested,

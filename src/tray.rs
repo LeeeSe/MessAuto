@@ -391,11 +391,11 @@ impl ApplicationHandler<UserEvent> for TrayApplication {
                             log::error!("{}", t!("config.failed_to_save_config", error = e));
                         }
                         info!(
-                            "Listen email {}",
+                            "{}",
                             if config.listen_email {
-                                "enabled"
+                                t!("config.listen_email_enabled")
                             } else {
-                                "disabled"
+                                t!("config.listen_email_disabled")
                             }
                         );
 
@@ -418,11 +418,11 @@ impl ApplicationHandler<UserEvent> for TrayApplication {
                             log::error!("{}", t!("config.failed_to_save_config", error = e));
                         }
                         info!(
-                            "Listen message {}",
+                            "{}",
                             if config.listen_message {
-                                "enabled"
+                                t!("config.listen_message_enabled")
                             } else {
-                                "disabled"
+                                t!("config.listen_message_disabled")
                             }
                         );
 
@@ -452,11 +452,11 @@ impl ApplicationHandler<UserEvent> for TrayApplication {
                             log::error!("{}", t!("config.failed_to_save_config", error = e));
                         }
                         info!(
-                            "Floating window {}",
+                            "{}",
                             if config.floating_window {
-                                "enabled"
+                                t!("config.floating_window_enabled")
                             } else {
-                                "disabled"
+                                t!("config.floating_window_disabled")
                             }
                         );
 
@@ -467,9 +467,15 @@ impl ApplicationHandler<UserEvent> for TrayApplication {
                         {
                             use std::process::Command;
                             if let Err(e) = Command::new("open").arg(&config_path).output() {
-                                log::error!("Failed to open config file: {}", e);
+                                log::error!(
+                                    "{}",
+                                    t!("tray.failed_to_open_config_file", error = e)
+                                );
                             } else {
-                                info!("Opened config file: {:?}", config_path);
+                                info!(
+                                    "{}",
+                                    t!("tray.opened_config_file", path = format!("{:?}", config_path))
+                                );
                             }
                         }
                         #[cfg(not(target_os = "macos"))]
@@ -484,9 +490,12 @@ impl ApplicationHandler<UserEvent> for TrayApplication {
                                 .arg(Config::get_log_file_path())
                                 .output()
                             {
-                                log::error!("Failed to open log file: {}", e);
+                                log::error!(
+                                    "{}",
+                                    t!("tray.failed_to_open_log_file", error = e)
+                                );
                             } else {
-                                info!("Opened log file");
+                                info!("{}", t!("tray.opened_log_file"));
                             }
                         }
                         #[cfg(not(target_os = "macos"))]
@@ -494,7 +503,7 @@ impl ApplicationHandler<UserEvent> for TrayApplication {
                             log::warn!("Log file opening is only supported on macOS");
                         }
                     } else if event.id == menu_items.check_update.id() {
-                        info!("用户触发检查更新");
+                        info!("{}", t!("tray.user_triggered_check_update"));
                         updater::check_for_updates();
                     } else if event.id == menu_items.hide_tray.id() {
                         if let Some(ref mut tray_icon) = self.tray_icon {
