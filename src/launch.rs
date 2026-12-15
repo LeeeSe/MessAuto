@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use crate::config::Config;
 use rust_i18n::t;
 
-rust_i18n::i18n!("../locales");
-
 pub struct LaunchManager {
     auto_launch: AutoLaunch,
 }

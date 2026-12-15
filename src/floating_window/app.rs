@@ -242,6 +242,11 @@ impl VerificationCodeApp {
 
 impl App for VerificationCodeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // egui repaints on events only; request a wake-up so the lifetime
+        // timeout below still fires on time without user interaction.
+        let remaining = self.lifetime.saturating_sub(self.created_at.elapsed());
+        ctx.request_repaint_after(Duration::from_millis(remaining.as_millis().min(1000) as u64));
+
         if self.should_close || self.created_at.elapsed() > self.lifetime {
             let ctx_clone = ctx.clone();
             std::thread::spawn(move || {

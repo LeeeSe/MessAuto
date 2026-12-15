@@ -4,7 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const DEFAULT_VERIFICATION_REGEX: &str = r"(?=[a-zA-Z0-9-]*[0-9])[a-zA-Z0-9-]{4,8}";
+
+static CONFIG_MTIME_MS: AtomicU64 = AtomicU64::new(0);
 
 pub struct LogTarget {
     file: Mutex<std::fs::File>,
@@ -80,7 +85,7 @@ impl Default for Config {
                 "code".to_string(),
                 "인증".to_string(),
             ],
-            verification_regex: r"(?=[a-zA-Z0-9-]*[0-9])[a-zA-Z0-9-]{4,8}".to_string(),
+            verification_regex: DEFAULT_VERIFICATION_REGEX.to_string(),
             version: 1,
         }
     }
@@ -114,10 +119,16 @@ impl Config {
 
         let content = fs::read_to_string(&path)?;
 
-        match toml::from_str(&content) {
+        match toml::from_str::<Self>(&content) {
             Ok(mut config) => {
+                // Only write the file back when a migration actually changed
+                // something; unconditional re-saves here could clobber a
+                // concurrent save from the tray.
+                let needs_save = config.version < 1;
                 config = Self::migrate_config(config);
-                config.save()?;
+                if needs_save {
+                    config.save()?;
+                }
                 Ok(config)
             }
             Err(_) => {
@@ -125,6 +136,37 @@ impl Config {
                 let config = Self::migrate_legacy_config(&content)?;
                 config.save()?;
                 Ok(config)
+            }
+        }
+    }
+
+    /// Reload config.toml into the shared instance when the file changed on
+    /// disk (e.g. the user edited it via the Config menu). Cheap mtime check;
+    /// full parse only when it actually changed.
+    pub fn reload_if_changed(shared: &Arc<Mutex<Self>>) {
+        let path = Self::get_config_path();
+        let Ok(meta) = fs::metadata(&path) else {
+            return;
+        };
+        let Ok(mtime) = meta.modified() else {
+            return;
+        };
+        let stamp = mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        if CONFIG_MTIME_MS.swap(stamp, Ordering::SeqCst) == stamp {
+            return;
+        }
+
+        match Self::load() {
+            Ok(loaded) => {
+                *shared.lock().unwrap() = loaded;
+                log::info!("{}", t!("logging.config_reloaded"));
+            }
+            Err(e) => {
+                log::warn!("{}", t!("logging.failed_to_reload_config", error = e));
             }
         }
     }
@@ -182,7 +224,7 @@ impl Config {
             }),
             verification_regex: legacy
                 .verification_regex
-                .unwrap_or_else(|| r"(?=[a-zA-Z0-9-]*[0-9])[a-zA-Z0-9-]{4,8}".to_string()),
+                .unwrap_or_else(|| DEFAULT_VERIFICATION_REGEX.to_string()),
             version: 1,
         })
     }
@@ -195,10 +237,19 @@ impl Config {
 
         fs::create_dir_all(&log_dir)?;
 
+        // Simple size-based rotation: keep one backup file when app.log grows too large.
+        const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+        let log_path = log_dir.join("app.log");
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() > MAX_LOG_BYTES {
+                let _ = fs::rename(&log_path, log_dir.join("app.log.1"));
+            }
+        }
+
         let log_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(log_dir.join("app.log"))?;
+            .open(&log_path)?;
 
         env_logger::Builder::from_default_env()
             .filter_level(log::LevelFilter::Info)
