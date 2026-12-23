@@ -68,23 +68,23 @@ fn main() {
     if test_mode {
         sleep(Duration::from_secs(2));
         info!("{}", t!("monitor.starting_test_verification_window"));
-        if let Ok(child) = ipc::spawn_floating_window("123456", "Test") {
+        if let Ok(pid) = ipc::spawn_floating_window("123456", "Test") {
             info!(
                 "{}",
                 t!(
                     "monitor.floating_window_process_started",
-                    child = format!("{:?}", child)
+                    child = format!("pid={}", pid)
                 )
             );
 
             thread::sleep(Duration::from_secs(5));
 
-            if let Ok(child2) = ipc::spawn_floating_window("654321", "Test") {
+            if let Ok(pid2) = ipc::spawn_floating_window("654321", "Test") {
                 info!(
                     "{}",
                     t!(
                         "monitor.second_floating_window_process_started",
-                        child2 = format!("{:?}", child2)
+                        child2 = format!("pid={}", pid2)
                     )
                 );
             }

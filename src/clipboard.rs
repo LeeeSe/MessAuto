@@ -15,15 +15,20 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("Failed to spawn pbcopy: {}", e))?;
 
-        if let Some(stdin) = child.stdin.as_mut() {
+        let write_result = if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(text.as_bytes())
-                .map_err(|e| format!("Failed to write to pbcopy stdin: {}", e))?;
-        }
+                .map_err(|e| format!("Failed to write to pbcopy stdin: {}", e))
+        } else {
+            Ok(())
+        };
 
-        child
+        let wait_result = child
             .wait()
-            .map_err(|e| format!("Failed to wait for pbcopy: {}", e))?;
+            .map_err(|e| format!("Failed to wait for pbcopy: {}", e));
+
+        write_result?;
+        wait_result?;
 
         Ok(())
     }
